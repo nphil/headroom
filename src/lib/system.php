@@ -100,6 +100,49 @@ function write_swap_limit(string $cg, ?int $bytes): bool {
     if (!swap_limit_matches($bytes,$live)) throw new \RuntimeException('The kernel accepted the swap limit but the container still reports '.$live.'.');
     return true;
 }
+/** Same kernel page rounding as the swap cap; null = unlimited ("max"). */
+function soft_limit_matches(?int $wanted, string $live): bool { return swap_limit_matches($wanted,$live); }
+/** Live soft-limit (memory.high) state of one container's own cgroup. 'ok' is true when nothing is wanted or the kernel reports the wanted value. */
+function soft_state(string $cg, ?int $wanted): array {
+    $file=$cg===''?'':$cg.'/memory.high'; $supported=$file!=='' && is_file($file);
+    $live=$supported?text($file):null;
+    return ['supported'=>$cg===''?null:$supported,'wanted'=>$wanted,'live'=>$live,
+        'ok'=>$wanted===null || ($live!==null && soft_limit_matches($wanted,$live)),'error'=>null];
+}
+/**
+ * Write memory.high in a container's OWN cgroup (null = max) and read it back. Returns true when it changed the value.
+ * Docker cannot set memory.high; above it the kernel throttles the app and reclaims its memory instead of killing it.
+ * $root is only a test seam for a temporary directory standing in for /sys/fs/cgroup/.
+ */
+function write_soft_limit(string $cg, ?int $bytes, string $root='/sys/fs/cgroup/'): bool {
+    if (!str_starts_with($cg,$root) || str_contains($cg,'..')) throw new \RuntimeException('The container control group could not be verified.');
+    $file=$cg.'/memory.high';
+    if (!is_file($file)) throw new \RuntimeException('This kernel does not offer a per-container soft limit: the container control group has no memory.high.');
+    if (soft_limit_matches($bytes,text($file))) return false;
+    if (@file_put_contents($file,$bytes===null?'max':(string)$bytes)===false) throw new \RuntimeException('The kernel refused the soft limit ('.(error_get_last()['message']??'write failed').').');
+    $live=text($file);
+    if (!soft_limit_matches($bytes,$live)) throw new \RuntimeException('The kernel accepted the soft limit but the container still reports '.$live.'.');
+    return true;
+}
+/** Re-read the soft state of every container that has a saved soft limit (after the daemon wrote it) and attach any refusal. */
+function soft_results(array $c, array $items, array $errors): array {
+    foreach ($items as $id=>$item) if ($item['kind']==='docker' && isset($c['soft_limits'][$item['name']])) {
+        $state=soft_state($item['cgroup'],$c['soft_limits'][$item['name']]);
+        if (isset($errors[$item['name']])) { $state['error']=$errors[$item['name']]; $state['ok']=false; }
+        $items[$id]['soft']=$state;
+    }
+    return $items;
+}
+/**
+ * Refuse a soft limit that is unsafe, naming why. $hard is the container's memory limit (0 = none), $usage its current use when running
+ * (null when stopped). memory.high below use makes the kernel throttle the app hard at once, so room above use is required.
+ */
+function soft_limit_check(int $bytes, int $hard, ?int $usage, int $ram): void {
+    if ($bytes < SOFT_LIMIT_MIN) throw new \InvalidArgumentException('A soft limit must be at least 64 MiB.');
+    if ($bytes > $ram) throw new \InvalidArgumentException('A soft limit cannot be above the server\'s RAM.');
+    if ($hard > 0 && $bytes >= $hard) throw new \InvalidArgumentException('The soft limit must be below the app\'s memory limit of '.round($hard/GIB,2).' GiB.');
+    if ($usage !== null && $bytes < $usage+max(256*MIB,(int)($usage*.1))) throw new \RuntimeException('That soft limit is too close to current use ('.round($usage/GIB,2).' GiB): the app would be throttled at once. Leave at least 10% or 256 MiB of room, whichever is larger.');
+}
 /** The limit as saved in the template: a --memory flag wins over Unraid's Memory field (it comes later on the docker command line). */
 function template_limit_text(array $fields): ?string {
     foreach (parameter_entries($fields['params']) as $entry) if (in_array($entry['flag'],['--memory','-m'],true) && is_string($entry['value'])) $flag=$entry['value'];
@@ -133,7 +176,7 @@ function docker_items(array $c): array {
         $out[$id]=['id'=>$id,'name'=>$name,'kind'=>'docker','state'=>$d['running']?'running':'stopped',
             'container_id'=>$d['id'],'pid'=>(int)$d['pid'],'cgroup'=>$cg,'usage'=>$cg?(int)text($cg.'/memory.current'):0,
             'limit'=>(int)$d['limit']>=UNLIMITED_MEMORY?0:(int)$d['limit'],'limit_template'=>$hasTemplate?template_limit_text($fields):null,'restart'=>$d['restart'],
-            'swap'=>swap_state($cg,$c['swap_limits'][$name]??null),
+            'swap'=>swap_state($cg,$c['swap_limits'][$name]??null),'soft'=>soft_state($cg,$c['soft_limits'][$name]??null),
             'cpu_shares'=>(int)$d['cpu_shares'],'cpu_weight'=>$cg&&is_file($cg.'/cpu.weight')?(int)text($cg.'/cpu.weight'):null,
             'cpu_template'=>$cpuFlag,'cpu_template_error'=>$cpuError,
             'cpuset'=>$d['cpuset']===''?null:$d['cpuset'],'cpuset_template'=>$hasTemplate?($fields['cpuset']===''?null:$fields['cpuset']):null,
@@ -205,7 +248,7 @@ function reservation_parents(array $c, array $items): void {
     foreach ($baseline as $path=>$original) if (is_file($path)) write_kernel($path,max($original,$wanted[$path]??0));
 }
 function apply_policy(array $c, ?array $items=null): array {
-    $items ??= inventory($c); reservation_check($c,$items); $errors=[]; $changed=0; $repairs=[]; $swapApplied=[]; $swapErrors=[];
+    $items ??= inventory($c); reservation_check($c,$items); $errors=[]; $changed=0; $repairs=[]; $swapApplied=[]; $swapErrors=[]; $softApplied=[]; $softErrors=[];
     try { reservation_parents($c,$items); } catch (\Throwable $e) { $errors[]=$e->getMessage(); }
     foreach ($items as $id=>$item) {
         if ($item['kind']==='docker' && $item['state']==='running' && !$item['cgroup']) { $errors[]=$id.': container control group could not be verified.'; continue; }
@@ -232,8 +275,14 @@ function apply_policy(array $c, ?array $items=null): array {
             try { if (write_swap_limit($cg,$wanted)) $swapApplied[]=$item['name']; }
             catch (\Throwable $e) { if (is_dir($cg)) $swapErrors[$item['name']]=$e->getMessage(); }
         }
+        // Soft limit (memory.high): same rules, own cgroup only.
+        $soft=$item['kind']==='docker'?($c['soft_limits'][$item['name']]??null):null;
+        if ($soft!==null) {
+            try { if (write_soft_limit($cg,$soft)) $softApplied[]=$item['name']; }
+            catch (\Throwable $e) { if (is_dir($cg)) $softErrors[$item['name']]=$e->getMessage(); }
+        }
     }
-    return ['processes'=>$changed,'repairs'=>$repairs,'errors'=>$errors,'swap_applied'=>$swapApplied,'swap_errors'=>$swapErrors];
+    return ['processes'=>$changed,'repairs'=>$repairs,'errors'=>$errors,'swap_applied'=>$swapApplied,'swap_errors'=>$swapErrors,'soft_applied'=>$softApplied,'soft_errors'=>$softErrors];
 }
 function update_memory(string $id, int $bytes): void {
     $args=['docker','update','--memory',(string)($bytes?:UNLIMITED_MEMORY)];
@@ -245,12 +294,17 @@ function update_memory(string $id, int $bytes): void {
         if (!$cg || (!$bytes && $actual!=='max') || ($bytes && ($actual==='max' || abs((int)$actual-$bytes)>=4096))) throw new \RuntimeException('Docker did not apply the requested memory limit. Check the live setting before retrying.');
     }
 }
+/** A new hard memory limit (0 = none) must stay strictly above the app's soft limit. */
+function hard_limit_check(int $bytes, ?int $soft): void {
+    if ($bytes && $soft!==null && $bytes<=$soft) throw new \InvalidArgumentException('This app has a soft limit of '.round($soft/GIB,2).' GiB. Lower the soft limit first: the memory limit must stay above it.');
+}
 function set_limit(string $name, int $bytes): void {
     $items=docker_items(config()); $item=$items['docker:'.$name]??null;
     if (!$item) throw new \RuntimeException('Container not found.');
     integer($bytes,0,meminfo()['MemTotal'],'Memory limit');
     if ($bytes && $bytes < 64*MIB) throw new \InvalidArgumentException('Limit must be at least 64 MiB.');
     if ($bytes && $item['state']==='running' && $bytes < $item['usage']+max(256*MIB,(int)($item['usage']*.1))) throw new \RuntimeException('That limit is too close to current use. Leave at least 10% or 256 MiB of room, whichever is larger.');
+    hard_limit_check($bytes,config()['soft_limits'][$name]??null);
     if ($bytes && $item['policy']['reserve_mib']*MIB>$bytes) throw new \InvalidArgumentException('Lower the reservation before lowering the app limit.');
     $path=template_for($name); $old=(string)file_get_contents($path);
     $xml=simplexml_load_string($old,'SimpleXMLElement',LIBXML_NONET);
@@ -305,6 +359,31 @@ function set_swap_limit(string $name, ?int $bytes): array {
     } else save_config($new);
     $current=$cg?(int)text($cg.'/memory.swap.current'):0;
     return ['live'=>$live,'current'=>$current,'over'=>$live && $bytes!==null && $current>$bytes];
+}
+/**
+ * Per-container soft memory limit (memory.high): null removes it (max), else bytes. Saved in Headroom's own settings and written to the
+ * container's own cgroup (the daemon re-applies it after every restart). Any refusal changes nothing.
+ */
+function set_soft_limit(string $name, ?int $bytes): array {
+    $c=config(); $item=docker_items($c)['docker:'.$name]??null;
+    if (!$item) throw new \RuntimeException('Container not found.');
+    $running=$item['state']==='running';
+    if ($bytes!==null) soft_limit_check($bytes,$item['limit'],$running?$item['usage']:null,meminfo()['MemTotal']);
+    $new=$c;
+    if ($bytes===null) unset($new['soft_limits'][$name]); else $new['soft_limits'][$name]=$bytes;
+    $new=validate($new); $live=false; $cg=$item['cgroup'];
+    if ($running) {
+        if (!$cg) throw new \RuntimeException('The container control group could not be verified; nothing was changed.');
+        apply_soft_limit($cg,$bytes,$item['soft']['live'],$item['soft']['supported'],fn()=>save_config($new));
+        $live=true;
+    } else save_config($new);
+    return ['live'=>$live];
+}
+/** Write memory.high, then run $save; if $save fails the previous live value is put back. $supported false + removal needs no write. */
+function apply_soft_limit(string $cg, ?int $bytes, ?string $previous, ?bool $supported, callable $save, string $root='/sys/fs/cgroup/'): void {
+    if ($bytes!==null || $supported) write_soft_limit($cg,$bytes,$root);
+    try { $save(); }
+    catch (\Throwable $e) { if ($previous!==null) @file_put_contents($cg.'/memory.high',$previous); throw $e; }
 }
 function arc_config(string $old, int $bytes): string {
     $lines=explode("\n",rtrim($old)); $found=false;

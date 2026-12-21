@@ -335,6 +335,60 @@ test('swap read-back accepts only the kernel page rounding and never trusts a fo
     rejects(fn()=>write_swap_limit('/tmp/not-a-cgroup',GIB)); rejects(fn()=>write_swap_limit('/sys/fs/cgroup/docker/../../etc',null));
     same(swap_state('',GIB)['supported'],null); same(swap_state('',GIB)['ok'],false); same(swap_state('',null)['ok'],true);
 });
+test('soft limits round-trip through settings and reject unsafe values',function(){
+    $old=defaults(); unset($old['soft_limits']);
+    same(validate($old)['soft_limits'],[]); same(validate([])['soft_limits'],[]);
+    $c=validate(['soft_limits'=>['zeta'=>21*GIB,'alpha'=>SOFT_LIMIT_MIN,'Mid_1'=>GIB]]);
+    same($c['soft_limits'],['Mid_1'=>GIB,'alpha'=>SOFT_LIMIT_MIN,'zeta'=>21*GIB]);
+    same(validate($c)['soft_limits'],$c['soft_limits']);
+    foreach([['app'=>SOFT_LIMIT_MIN-1],['app'=>0],['app'=>-1],['app'=>'1g'],['app'=>1.5],['app'=>null],['app'=>1025*GIB],['../x'=>GIB],[''=>GIB],['vm:x'=>GIB]] as $bad) rejects(fn()=>validate(['soft_limits'=>$bad]));
+    rejects(fn()=>validate(['soft_limits'=>'none']));
+});
+test('soft limit checks: floor, RAM, below the hard limit, room above use',function(){
+    $ram=64*GIB; soft_limit_check(21*GIB,24*GIB,null,$ram); soft_limit_check(21*GIB,0,5*GIB,$ram); soft_limit_check(SOFT_LIMIT_MIN,0,null,$ram);
+    rejects(fn()=>soft_limit_check(SOFT_LIMIT_MIN-1,0,null,$ram));
+    rejects(fn()=>soft_limit_check($ram+1,0,null,$ram));
+    rejects(fn()=>soft_limit_check(24*GIB,24*GIB,null,$ram)); rejects(fn()=>soft_limit_check(25*GIB,24*GIB,null,$ram));
+    soft_limit_check(24*GIB-1,24*GIB,null,$ram);
+    rejects(fn()=>soft_limit_check(10*GIB,0,10*GIB,$ram));                 // at use
+    rejects(fn()=>soft_limit_check(10*GIB+256*MIB-1,0,10*GIB,$ram));       // 10% (1 GiB) is the larger margin
+    rejects(fn()=>soft_limit_check(11*GIB-1,0,10*GIB,$ram)); soft_limit_check(11*GIB,0,10*GIB,$ram);
+    soft_limit_check(GIB,0,512*MIB,$ram); // 256 MiB is the larger margin at small use
+    rejects(fn()=>soft_limit_check(700*MIB,0,512*MIB,$ram));
+    same(parse_soft_limit('none'),null); same(parse_soft_limit(' Unlimited '),null); same(parse_soft_limit('21g'),21*GIB); same(parse_soft_limit(GIB),GIB);
+    rejects(fn()=>parse_soft_limit('lots')); rejects(fn()=>parse_soft_limit(null));
+    same(control_parse('set-soft-limit',['name'=>'cody','limit'=>'none']),['name'=>'cody','bytes'=>null]);
+    same(control_parse('set-soft-limit',['name'=>'cody','limit'=>'21g'])['bytes'],21*GIB);
+    rejects(fn()=>control_parse('set-soft-limit',['name'=>'cody'])); rejects(fn()=>control_parse('set-soft-limit',['name'=>'cody','limit'=>'1g','x'=>1]));
+});
+test('soft read-back accepts only page rounding; writes go to the container own memory.high and roll back on failure',function(){
+    same(soft_limit_matches(null,'max'),true); same(soft_limit_matches(null,'0'),false);
+    same(soft_limit_matches(21*GIB,(string)(21*GIB)),true); same(soft_limit_matches(21*GIB+100,(string)(21*GIB)),true);
+    same(soft_limit_matches(21*GIB+65536,(string)(21*GIB)),false); same(soft_limit_matches(21*GIB,'max'),false); same(soft_limit_matches(GIB,'x'),false);
+    same(soft_state('',GIB)['supported'],null); same(soft_state('',null)['ok'],true);
+    rejects(fn()=>write_soft_limit('/tmp/not-a-cgroup',GIB)); rejects(fn()=>write_soft_limit('/sys/fs/cgroup/docker/../../etc',null));
+    $root=sys_get_temp_dir().'/hrsoft-'.bin2hex(random_bytes(4)).'/'; $cg=$root.'ctr'; mkdir($cg,0777,true);
+    try {
+        rejects(fn()=>write_soft_limit($cg,GIB,$root));                       // no memory.high: unsupported kernel
+        file_put_contents($cg.'/memory.high',"max\n");
+        same(write_soft_limit($cg,21*GIB,$root),true); same(trim((string)file_get_contents($cg.'/memory.high')),(string)(21*GIB));
+        same(write_soft_limit($cg,21*GIB,$root),false);
+        same(soft_state($cg,21*GIB)['ok'],true); same(soft_state($cg,20*GIB)['ok'],false); same(soft_state($cg,null)['live'],(string)(21*GIB));
+        same(write_soft_limit($cg,null,$root),true); same(trim((string)file_get_contents($cg.'/memory.high')),'max');
+        // A failing save puts the previous live value back.
+        apply_soft_limit($cg,5*GIB,'max',true,fn()=>null,$root); same(trim((string)file_get_contents($cg.'/memory.high')),(string)(5*GIB));
+        try { apply_soft_limit($cg,8*GIB,(string)(5*GIB),true,function(){ throw new \RuntimeException('disk full'); },$root); throw new \LogicException('no rollback'); }
+        catch(\RuntimeException $e) { same($e->getMessage(),'disk full'); }
+        same(trim((string)file_get_contents($cg.'/memory.high')),(string)(5*GIB));
+        // Removing on a cgroup without support writes nothing and still saves.
+        $saved=false; apply_soft_limit($cg,null,null,false,function()use(&$saved){ $saved=true; },$root); same($saved,true);
+    } finally { @unlink($cg.'/memory.high'); @rmdir($cg); @rmdir($root); }
+});
+test('lowering the hard limit below an existing soft limit is refused naming the soft limit',function(){
+    hard_limit_check(24*GIB,21*GIB); hard_limit_check(0,21*GIB); hard_limit_check(GIB,null);
+    rejects(fn()=>hard_limit_check(21*GIB,21*GIB)); rejects(fn()=>hard_limit_check(8*GIB,21*GIB));
+    try { hard_limit_check(8*GIB,21*GIB); } catch(\InvalidArgumentException $e) { same(str_contains($e->getMessage(),'soft limit of 21 GiB'),true); }
+});
 test('memory priority requests clear the options a level cannot use',function(){
     $saved=['level'=>'early','whole'=>true,'reserve_mib'=>0,'eligible'=>true];
     same(memory_priority_policy($saved,'never'),['level'=>'never','whole'=>true,'reserve_mib'=>0,'eligible'=>false]);
@@ -374,7 +428,8 @@ test('automation failures map to stable codes and exit statuses',function(){
 test('container records report configured and live values separately',function(){
     $item=['name'=>'plex','state'=>'running','container_id'=>str_repeat('a',64),'template_available'=>true,'limit'=>8*GIB,'usage'=>GIB,'limit_template'=>'8g','adj'=>0,
         'policy'=>['level'=>'normal','score'=>0,'custom'=>false,'source'=>'template'],'cpu_shares'=>0,'cpu_weight'=>100,'cpu_template'=>4096,'cpu_template_error'=>null,
-        'cpuset'=>'0-3','cpuset_template'=>'0,8','swap'=>['supported'=>true,'wanted'=>GIB,'live'=>'max','current'=>0,'ok'=>false,'error'=>null]];
+        'cpuset'=>'0-3','cpuset_template'=>'0,8','swap'=>['supported'=>true,'wanted'=>GIB,'live'=>'max','current'=>0,'ok'=>false,'error'=>null],
+        'soft'=>['supported'=>true,'wanted'=>21*GIB,'live'=>'max','ok'=>false,'error'=>null]];
     $r=container_record($item);
     same($r['container_id'],'aaaaaaaaaaaa'); same($r['cpu_priority']['level'],'high'); same($r['cpu_priority']['live_shares'],1024); same($r['cpu_priority']['applied'],false);
     same($r['cpu_pinning'],['live'=>'0-3','template'=>'0,8','read_only'=>true,'manage_url'=>'/Settings/CPUset']);
@@ -382,13 +437,16 @@ test('container records report configured and live values separately',function()
     $r=container_record(array_replace($item,['cpu_template'=>26000,'swap'=>['supported'=>true,'wanted'=>null,'live'=>'max','current'=>5,'ok'=>true,'error'=>null]]));
     same($r['cpu_priority']['level'],'custom'); same($r['swap_limit']['mode'],'unlimited'); same($r['swap_limit']['error'],null);
     same(container_record(array_replace($item,['state'=>'stopped']))['swap_limit']['applied'],null);
+    same(container_record($item)['soft_limit'],['bytes'=>21*GIB,'live'=>'max','live_bytes'=>null,'supported'=>true,'applied'=>false,'error'=>'The container reports a soft limit of max, not the saved one.']);
+    same(container_record(array_replace($item,['soft'=>['supported'=>true,'wanted'=>null,'live'=>(string)GIB,'ok'=>true,'error'=>null]]))['soft_limit']['live_bytes'],GIB);
+    same(container_record(array_replace($item,['state'=>'stopped']))['soft_limit']['applied'],null);
     same(json_decode(json_encode($r),true),$r);
 });
 test('version command reports support and takes no input',function(){
     same(control_parse('version',[]),[]);
     rejects(fn()=>control_parse('version',['name'=>'plex']));
     $v=control_version();
-    same($v['interface'],1); same(in_array('version',$v['commands'],true),true); same(in_array('swap_limit',$v['features'],true),true);
+    same($v['interface'],1); same(in_array('version',$v['commands'],true),true); same(in_array('swap_limit',$v['features'],true),true); same(in_array('soft_memory_limit',$v['features'],true),true); same(in_array('set-soft-limit',$v['commands'],true),true);
     same($v['cpu_levels'],['high','normal','low','lowest']); same($v['memory_levels'],['never','last','normal','early','first','default']);
     same(CONTROL_READ_ONLY,['version','list']);
 });
@@ -406,7 +464,8 @@ test('memory priority options are validated and layered after the level rules',f
     rejects(fn()=>validate(['items'=>['docker:cam'=>memory_priority_policy($saved,'never',['eligible'=>true])]]));
     $item=['name'=>'plex','state'=>'running','container_id'=>str_repeat('a',64),'template_available'=>true,'limit'=>0,'usage'=>0,'limit_template'=>null,'adj'=>-500,
         'policy'=>['level'=>'last','score'=>-500,'custom'=>false,'source'=>'template','reserve_mib'=>512,'whole'=>true,'eligible'=>false],'cpu_shares'=>0,'cpu_weight'=>100,'cpu_template'=>null,'cpu_template_error'=>null,
-        'cpuset'=>null,'cpuset_template'=>null,'swap'=>['supported'=>true,'wanted'=>null,'live'=>'max','current'=>0,'ok'=>true,'error'=>null]];
+        'cpuset'=>null,'cpuset_template'=>null,'swap'=>['supported'=>true,'wanted'=>null,'live'=>'max','current'=>0,'ok'=>true,'error'=>null],
+        'soft'=>['supported'=>true,'wanted'=>null,'live'=>'max','ok'=>true,'error'=>null]];
     $mp=container_record($item)['memory_priority'];
     same([$mp['reserve_mib'],$mp['whole'],$mp['eligible']],[512,true,false]);
 });

@@ -43,7 +43,7 @@ try {
             $id=(string)($body['id']??''); if(!valid_id($id)) throw new \InvalidArgumentException('Invalid app.');
             if(isset(inventory($old)[$id])) throw new \RuntimeException('This app still exists. Set its preference instead.');
             unset($new['items'][$id]);
-            if(str_starts_with($id,'docker:')) unset($new['swap_limits'][substr($id,7)]);
+            if(str_starts_with($id,'docker:')) { unset($new['swap_limits'][substr($id,7)]); unset($new['soft_limits'][substr($id,7)]); }
             save_config($new); $message='Removed the absent app preference.';
         } elseif ($action==='limit') {
             $name=$body['name']??''; $bytes=$body['bytes']??null;
@@ -56,6 +56,10 @@ try {
             $name=$body['name']??''; $bytes=$body['bytes']??null;
             if(!is_string($name)||!valid_id('docker:'.$name)||($bytes!==null&&!is_int($bytes))) throw new \InvalidArgumentException('Invalid swap limit.');
             $message=change_swap_limit($name,$bytes);
+        } elseif ($action==='soft-limit') {
+            $name=$body['name']??''; $bytes=$body['bytes']??null;
+            if(!is_string($name)||!valid_id('docker:'.$name)||($bytes!==null&&!is_int($bytes))) throw new \InvalidArgumentException('Invalid soft limit.');
+            $message=change_soft_limit($name,$bytes);
         } elseif ($action==='zram') {
             $allowed=['zram_enabled','zram_size','zram_percent','zram_algo','zram_priority','swappiness'];
             if(array_diff(array_keys($body),$allowed)) throw new \InvalidArgumentException('Unknown compressed-swap setting.');
@@ -87,7 +91,7 @@ try {
             notify('Headroom test','Test notification delivered by the normal Unraid notification system. No apps were stopped.','normal'); $message='Test sent through Unraid notifications.';
         } else { throw new \InvalidArgumentException('Unknown action.'); }
         event('settings',$message); $reply=['message'=>$message];
-        if(in_array($action,['policy','priority-clear','limit','cpu-priority','swap-limit'],true)) {
+        if(in_array($action,['policy','priority-clear','limit','cpu-priority','swap-limit','soft-limit'],true)) {
             $reply['inventory']=['items'=>public_items(inventory(config())),'updated'=>microtime(true)];
         }
         return $reply;

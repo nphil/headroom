@@ -81,6 +81,10 @@ try {
                     foreach($result['swap_errors'] as $name=>$why) event('swap-limit',$name.': '.$why,'swap-limit:'.md5($name.$why));
                     $items=swap_results($c,$items,$result['swap_errors']);
                     if ($result['swap_errors']) $errors['swap_limits']=implode('; ',array_map(fn($n,$w)=>$n.' swap limit: '.$w,array_keys($result['swap_errors']),$result['swap_errors'])); else unset($errors['swap_limits']);
+                    foreach($result['soft_applied'] as $name) event('soft-limit',$name.': soft limit applied to the container\'s own control group.');
+                    foreach($result['soft_errors'] as $name=>$why) event('soft-limit',$name.': '.$why,'soft-limit:'.md5($name.$why));
+                    $items=soft_results($c,$items,$result['soft_errors']);
+                    if ($result['soft_errors']) $errors['soft_limits']=implode('; ',array_map(fn($n,$w)=>$n.' soft limit: '.$w,array_keys($result['soft_errors']),$result['soft_errors'])); else unset($errors['soft_limits']);
                     foreach ($items as $i) if ($i['kind']==='docker') $containers[$i['container_id']]=$i['name'];
                     if (count($containers)>500) $containers=array_slice($containers,-500,null,true);
                 },false);

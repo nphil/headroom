@@ -8,7 +8,7 @@ require_once __DIR__.'/monitor.php';
  * Every change* function expects the caller to hold the operation lock, and never restarts a container.
  */
 final class NotFound extends \RuntimeException {}
-const CONTROL_COMMANDS=['version','list','set-memory-limit','set-memory-priority','set-cpu-priority','set-swap-limit'];
+const CONTROL_COMMANDS=['version','list','set-memory-limit','set-memory-priority','set-cpu-priority','set-swap-limit','set-soft-limit'];
 const CONTROL_READ_ONLY=['version','list'];
 const CONTROL_INTERFACE=1;
 const CONTROL_FIELDS=[
@@ -18,6 +18,7 @@ const CONTROL_FIELDS=[
     'set-memory-priority'=>['name','level'],
     'set-cpu-priority'=>['name','level'],
     'set-swap-limit'=>['name','limit'],
+    'set-soft-limit'=>['name','limit'],
 ];
 /** Optional extras, only for set-memory-priority: the reserve and stop options a caller may need to put back after a change. */
 const CONTROL_OPTIONAL=['set-memory-priority'=>['reserve_mib','whole','eligible']];
@@ -42,6 +43,11 @@ function parse_swap_limit(mixed $value): ?int {
     if (is_string($value)) { $word=strtolower(trim($value)); if ($word==='unlimited') return null; if ($word==='none') return 0; }
     return parse_bytes($value,'"limit"');
 }
+/** Soft limit: "none"/"unlimited" (null, writes max) or a size; range checks happen in set_soft_limit(). */
+function parse_soft_limit(mixed $value): ?int {
+    if (is_string($value) && in_array(strtolower(trim($value)),['none','unlimited'],true)) return null;
+    return parse_bytes($value,'"limit"');
+}
 /** Policy for a named memory priority: the saved options are kept, and the fields a level cannot use are cleared (as the Settings page does). Explicit options are applied after that and checked by validate(). */
 function memory_priority_policy(array $saved, string $level, array $options=[]): array {
     if (!isset(LEVELS[$level])) throw new \InvalidArgumentException('"level" must be one of: '.implode(', ',array_keys(LEVELS)).', default.');
@@ -62,6 +68,7 @@ function control_parse(string $command, array $input): array {
     $args+=match($command) {
         'set-memory-limit'=>['bytes'=>parse_memory_limit($input['limit'])],
         'set-swap-limit'=>['bytes'=>parse_swap_limit($input['limit'])],
+        'set-soft-limit'=>['bytes'=>parse_soft_limit($input['limit'])],
         'set-memory-priority'=>['level'=>is_string($input['level']??null)&&($input['level']==='default'||isset(LEVELS[$input['level']]))?$input['level']:throw new \InvalidArgumentException('"level" must be one of: '.implode(', ',array_keys(LEVELS)).', default.')],
         'set-cpu-priority'=>['level'=>is_string($input['level']??null)&&isset(CPU_LEVELS[$input['level']])?$input['level']:throw new \InvalidArgumentException('"level" must be one of: '.implode(', ',array_keys(CPU_LEVELS)).'.')],
     };
@@ -84,10 +91,11 @@ function control_failure(\Throwable $e): array {
 }
 /** The stable per-container record: what is configured, and what the container reports right now. */
 function container_record(array $item): array {
-    $p=$item['policy']; $template=$item['template_available']; $swap=$item['swap']; $running=$item['state']==='running';
+    $p=$item['policy']; $template=$item['template_available']; $swap=$item['swap']; $soft=$item['soft']; $running=$item['state']==='running';
     $liveShares=cpu_effective($item['cpu_shares']); $savedShares=$template?cpu_effective($item['cpu_template']):$liveShares;
     $cpuLevel=$item['cpu_template_error']?null:cpu_level($savedShares); $live=$swap['live'];
     $swapError=$swap['error']??($running&&!$swap['ok']?($swap['supported']?'The container reports a swap limit of '.$live.', not the saved one.':'This kernel has no per-container swap limit for this container.'):null);
+    $softLive=$soft['live']; $softError=$soft['error']??($running&&!$soft['ok']?($soft['supported']?'The container reports a soft limit of '.$softLive.', not the saved one.':'This kernel has no per-container soft limit for this container.'):null);
     return [
         'name'=>$item['name'],'state'=>$item['state'],'container_id'=>substr($item['container_id'],0,12),
         'template'=>$template,'editable'=>$template,
@@ -96,6 +104,7 @@ function container_record(array $item): array {
         'cpu_priority'=>['level'=>$cpuLevel??'custom','label'=>$cpuLevel?CPU_LABELS[$cpuLevel]:'Custom','shares'=>$savedShares,'template_flag'=>$template?$item['cpu_template']:null,'live_shares'=>$liveShares,'live_weight'=>$item['cpu_weight'],'applied'=>$savedShares===$liveShares,'error'=>$item['cpu_template_error']],
         'cpu_pinning'=>['live'=>$item['cpuset'],'template'=>$item['cpuset_template'],'read_only'=>true,'manage_url'=>'/Settings/CPUset'],
         'swap_limit'=>['mode'=>$swap['wanted']===null?'unlimited':($swap['wanted']===0?'none':'limited'),'bytes'=>$swap['wanted'],'live'=>$live,'live_bytes'=>$live!==null&&ctype_digit($live)?(int)$live:null,'current_bytes'=>$swap['current'],'supported'=>$swap['supported'],'applied'=>$running?$swap['ok']:null,'error'=>$swapError],
+        'soft_limit'=>['bytes'=>$soft['wanted'],'live'=>$softLive,'live_bytes'=>$softLive!==null&&ctype_digit($softLive)?(int)$softLive:null,'supported'=>$soft['supported'],'applied'=>$running?$soft['ok']:null,'error'=>$softError],
     ];
 }
 function control_list(?string $name=null): array {
@@ -107,7 +116,7 @@ function control_list(?string $name=null): array {
 }
 function control_version(): array {
     return ['headroom'=>VERSION,'unraid'=>unraid_version(),'interface'=>CONTROL_INTERFACE,'commands'=>CONTROL_COMMANDS,
-        'features'=>['memory_limit','memory_priority','memory_priority_options','cpu_priority','cpu_pinning_read','swap_limit'],
+        'features'=>['memory_limit','memory_priority','memory_priority_options','cpu_priority','cpu_pinning_read','swap_limit','soft_memory_limit'],
         'memory_levels'=>array_merge(array_keys(LEVELS),['default']),'cpu_levels'=>array_keys(CPU_LEVELS)];
 }
 function require_container(string $name): void {
@@ -162,6 +171,14 @@ function change_swap_limit(string $name, ?int $bytes): string {
     if (!$r['live']) return $name.': swap allowance '.$what.' saved'.($bytes===null?'.':'. It is applied as soon as the app starts.');
     return $name.': swap allowance '.$what.', applied to the app\'s own control group'.($r['over']?'. It already holds more than that in swap; those pages stay until used, but no more are added.':'.');
 }
+function change_soft_limit(string $name, ?int $bytes): string {
+    require_container($name);
+    $r=set_soft_limit($name,$bytes);
+    if ($bytes===null) return $name.': soft limit removed'.($r['live']?' and lifted live.':'.');
+    $what=round($bytes/GIB,2).' GiB';
+    if (!$r['live']) return $name.': soft limit '.$what.' saved. It is applied as soon as the app starts.';
+    return $name.': soft limit '.$what.', applied to the app\'s own control group. Above it the app is slowed down and its memory reclaimed, before it reaches its hard limit.';
+}
 /** Run one validated command and return its JSON result. Mutations take the operation lock, waiting up to 30 s for the daemon or Settings page. */
 function control_execute(string $command, array $args): array {
     if ($command==='version') return control_version();
@@ -171,6 +188,7 @@ function control_execute(string $command, array $args): array {
         'set-memory-priority'=>change_memory_priority($args['name'],$args['level'],$args['options']??[]),
         'set-cpu-priority'=>change_cpu_priority($args['name'],$args['level']),
         'set-swap-limit'=>change_swap_limit($args['name'],$args['bytes']),
+        'set-soft-limit'=>change_soft_limit($args['name'],$args['bytes']),
     });
     return ['message'=>$message,'container'=>control_list($args['name'])['containers'][0]];
 }

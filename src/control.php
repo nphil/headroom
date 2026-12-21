@@ -5,7 +5,7 @@ namespace Headroom;
 require_once __DIR__.'/lib/control.php';
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
 ini_set('display_errors','stderr');
-const USAGE='headroom control: list | set-memory-limit | set-memory-priority | set-cpu-priority | set-swap-limit. '
+const USAGE='headroom control: list | set-memory-limit | set-memory-priority | set-cpu-priority | set-swap-limit | set-soft-limit. '
     .'Input is one JSON object on stdin or after --json; output is one JSON object on stdout. See docs/HeadroomControl.md.';
 function out(array $data, int $exit): never {
     $json=json_encode($data,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE);

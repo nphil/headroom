@@ -131,6 +131,10 @@ function uninstall(): void {
             try { write_swap_limit($i['cgroup'],null); }
             catch (\Throwable $e) { event('error',$i['name'].': could not lift the Headroom swap limit while removing Headroom ('.$e->getMessage().'). It ends when the app restarts.'); }
         }
+        if ($i['kind']==='docker' && $i['cgroup'] && isset($c['soft_limits'][$i['name']])) {
+            try { write_soft_limit($i['cgroup'],null); }
+            catch (\Throwable $e) { event('error',$i['name'].': could not lift the Headroom soft limit while removing Headroom ('.$e->getMessage().'). It ends when the app restarts.'); }
+        }
     }
     @unlink('/etc/libvirt/hooks/qemu.d/50-headroom');
     backup(CONFIG.'/headroom.cron'); @unlink(CONFIG.'/headroom.cron'); run(['/usr/local/sbin/update_cron']);

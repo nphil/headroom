@@ -42,7 +42,7 @@ All `set-*` commands return `{"ok":true,"command":...,"message":"<what happened>
 
 ### `version`
 
-Input: none. Output: `{"ok":true,"command":"version","headroom":"<version>","unraid":"<version>","interface":1,"commands":[...],"features":["memory_limit","memory_priority","memory_priority_options","cpu_priority","cpu_pinning_read","swap_limit"],"memory_levels":["never","last","normal","early","first","default"],"cpu_levels":["high","normal","low","lowest"]}`. Use it to detect support: a Headroom without this CLI has no `control.php` (shell exit 127), and one with an older CLI answers `invalid_argument` ("Unknown command") with exit 2. `interface` rises only when an existing command changes incompatibly; new commands, fields and features are additive.
+Input: none. Output: `{"ok":true,"command":"version","headroom":"<version>","unraid":"<version>","interface":1,"commands":[...],"features":["memory_limit","memory_priority","memory_priority_options","cpu_priority","cpu_pinning_read","swap_limit","soft_memory_limit"],"memory_levels":["never","last","normal","early","first","default"],"cpu_levels":["high","normal","low","lowest"]}`. Use it to detect support: a Headroom without this CLI has no `control.php` (shell exit 127), and one with an older CLI answers `invalid_argument` ("Unknown command") with exit 2. `interface` rises only when an existing command changes incompatibly; new commands, fields and features are additive.
 
 ### `list`
 
@@ -89,6 +89,12 @@ Input: `{"name":"plex","limit":"2g"}`. `limit` is `"unlimited"` (default, no cap
 Stored in Headroom's settings (`swap_limits` in `/boot/config/plugins/headroom/settings.json`) and written to the container's **own** cgroup file `memory.swap.max`. The daemon re-applies it within about 15 seconds after every container start or restart, and when the live value drifts. For a running container the value is written and read back first; a refusal (exit 4) saves nothing. A stopped container only has the setting saved.
 Caveats, also in the message: swap the container already holds above a new limit stays until it is used; no more is added. `none` on a container with a memory limit means the kernel stops a process inside it at the limit instead of using compressed swap. Docker itself cannot do this on Unraid (it ignores `--memory-swap` because Docker runs in the root cgroup), which is why it lives in Headroom.
 
+### `set-soft-limit`
+
+Input: `{"name":"cody","limit":"21g"}`. `limit` is a size string, whole bytes, or `"none"` / `"unlimited"` to remove the soft limit (the kernel value goes back to `max`).
+A soft limit is the kernel's `memory.high`: above it the app is slowed down and its memory reclaimed, before it reaches its hard limit (`set-memory-limit`). Docker cannot set it on Unraid, so it is stored in Headroom's settings (`soft_limits` in `/boot/config/plugins/headroom/settings.json`) and written to the container's **own** cgroup. The daemon re-applies it within about 15 seconds after every container start or restart, and when the live value drifts; the plugin removal lifts it. A running container is written and read back first; a refusal saves nothing.
+Refused (exit 2 or 4, nothing changed): below 64 MiB; above the server's RAM; at or above the container's hard memory limit; for a running container, less than 10% or 256 MiB (whichever is larger) above its current memory use (a lower value would throttle it at once). `set-memory-limit` is likewise refused when the new hard limit is not above the soft limit, and the message names the soft limit; lower the soft limit first.
+
 ## Container record
 
 | Field | Type | Meaning |
@@ -102,6 +108,7 @@ Caveats, also in the message: swap the container already holds above a new limit
 | `cpu_priority` | object | `level` (`high`\|`normal`\|`low`\|`lowest`\|`custom`), `label`, `shares` (configured, 1024 when no flag), `template_flag` (literal value in the template, null if none), `live_shares` (Docker's value, 1024 when unset), `live_weight` (kernel `cpu.weight`, informational; its mapping depends on the runtime), `applied` (`shares` equals `live_shares`), `error` (null, or text when the template's flag is invalid). |
 | `cpu_pinning` | object | Read only: `live` (Docker's cpuset, null = all CPUs), `template` (Unraid's CPU pinning for the container, null = none), `read_only: true`, `manage_url: "/Settings/CPUset"`. Change pinning on Unraid's own CPU Pinning page. |
 | `swap_limit` | object | `mode` (`unlimited`\|`none`\|`limited`), `bytes` (saved cap; null when unlimited), `live` (kernel text: `"max"` or bytes; null when stopped or unsupported), `live_bytes`, `current_bytes` (swap in use), `supported` (the container's cgroup has `memory.swap.max`; null when stopped), `applied` (live matches saved; null when stopped), `error` (null, or why it is not in effect). |
+| `soft_limit` | object | `bytes` (saved soft limit; null when none), `live` (kernel `memory.high` text: `"max"` or bytes; null when stopped or unsupported), `live_bytes`, `supported` (the container's cgroup has `memory.high`; null when stopped), `applied` (live matches saved; null when stopped), `error` (null, or why it is not in effect). |
 
 ## Example
 
@@ -115,4 +122,4 @@ $ echo '{"name":"CodyWorker","level":"lowest"}' | ssh unraid /usr/local/emhttp/p
 - Run `list` after a change if you need to be certain: compare `applied` flags, not just the exit status.
 - Changes are serialized with Headroom's daemon and the Settings page. Concurrent callers wait their turn (30 s), then get `busy`.
 - Every template edit is backed up under `/boot/config/plugins/dockerMan/backup-...` first by Headroom's usual backup step, and uninstalling Headroom restores the original `--cpu-shares`, `--oom-score-adj` and memory settings it changed.
-- The same operations are available to the Settings page through `api.php` (actions `cpu-priority`, `swap-limit`, `limit`, `policy`); the CLI and the page share one implementation (`src/lib/control.php`).
+- The same operations are available to the Settings page through `api.php` (actions `cpu-priority`, `swap-limit`, `soft-limit`, `limit`, `policy`); the CLI and the page share one implementation (`src/lib/control.php`).

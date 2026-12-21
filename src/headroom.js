@@ -86,6 +86,7 @@
       const level=cpuLevel(item);
       return (level?'':`<option value="custom" selected disabled>Custom (${savedShares(item)} shares)</option>`)+Object.entries(cpuLabels).map(([value,label])=>`<option value="${value}"${value===level?' selected':''}>${label}</option>`).join('');
     }
+    const softOf = item => item.soft||{wanted:null,supported:null,live:null,ok:true,error:null};
     function swapOptions(item) {
       return Object.entries({unlimited:'Unlimited (default)',none:'None',limited:'Up to a size'}).map(([value,label])=>`<option value="${value}"${value===swapMode(item)?' selected':''}>${label}</option>`).join('');
     }
@@ -96,6 +97,7 @@
         +(item.core?'<div class="hr-locked"><i class="fa fa-lock" aria-hidden="true"></i>Always protected</div>':`<form data-form="policy" class="hr-priority"><label><span class="hr-sr">${esc(item.name)} memory priority</span><select name="level"${editable?'':' disabled'}>${options(item)}</select></label><button class="hr-row-save" type="submit" hidden>Apply</button></form>`)
         +`<button type="button" class="hr-details-toggle" data-expand aria-expanded="false" aria-label="Details for ${esc(item.name)}">Details</button></div><div class="hr-app-details" hidden><span data-actual></span><div class="hr-detail-forms">`
         +(docker?`<form data-form="limit"><label>Memory limit (GiB)<input name="gib" type="number" min="0" step="0.0625" value="${item.limit/1073741824}" required${editable?'':' disabled'}></label><small class="hr-help">0 = no limit. Applied live and saved in ${latest.native_memory?'Unraid\'s own Memory limit field':'the Unraid template'}.</small><button type="submit"${editable?'':' disabled'}>Set memory limit</button><p class="hr-help" data-limit-warning></p></form>`:'')
+        +(docker?`<form data-form="soft"><label>Soft limit (GiB)<input name="soft_gib" type="number" min="0" step="0.0625" value="${softOf(item).wanted?+(softOf(item).wanted/1073741824).toFixed(3):0}" required></label><small class="hr-help">0 = no soft limit. Above this the app is slowed down and its memory reclaimed, before it reaches its hard limit.</small><button type="submit">Set soft limit</button><p class="hr-help" data-soft-live></p></form>`:'')
         +(docker?`<form data-form="cpu"><label>CPU priority<select name="cpu_level"${editable?'':' disabled'}>${cpuOptions(item)}</select></label><small class="hr-help">When the CPU is busy, a lower priority gives way to other apps. Saved as Docker's CPU shares in the Unraid template and applied live. No restart.</small><button type="submit"${editable?'':' disabled'}>Set CPU priority</button><p class="hr-help" data-cpu-live></p><p class="hr-help" data-pinning></p></form>`:'')
         +(docker?`<form data-form="swap"><label>Swap this app may use<select name="swap_mode">${swapOptions(item)}</select></label><label data-swap-size${swapMode(item)==='limited'?'':' hidden'}>Up to (GiB)<input name="swap_gib" type="number" min="0.0625" step="0.0625" value="${swapOf(item).wanted?+(swapOf(item).wanted/1073741824).toFixed(3):1}"></label><small class="hr-help">Applied to this app's own control group and re-applied by Headroom every time it starts. Swap it already holds stays until it is used.</small><button type="submit">Set swap allowance</button><p class="hr-help" data-swap-live></p></form>`:'')
         +(!item.core?`<form data-form="policy"><input type="hidden" name="level" value="${p.custom?'custom':p.level}"><label>Reserved RAM (MiB)<input type="number" name="reserve_mib" min="0" max="65536" value="${p.reserve_mib}" required${item.kind==='proc'?' disabled':''}></label><small class="hr-help">Only Always protected / Keep running. A reclaim shield, not extra RAM; combined reservations stay below 25% of RAM.</small>${docker?`<label><input name="whole" type="checkbox"${p.whole?' checked':''}> Stop the whole app if one process runs out</label><label><input name="eligible" type="checkbox"${p.eligible?' checked':''}> Allow a graceful early stop</label><small class="hr-help">Whole-app stopping is off by default. Early stops also need the global switch; protected apps are excluded.</small>`:''}<div class="hr-inline"><button type="submit"${editable?'':' disabled'}>Save options</button>${docker&&editable?'<button type="button" data-clear-priority>Use Docker default</button>':''}</div></form>`:'<p class="hr-help">Core services stay protected. Restarted host services are checked automatically. No container processes are treated as core services.</p>')+'</div></div>';
@@ -135,6 +137,12 @@
           cpuLive.textContent=`Live: ${live} shares${item.cpu_weight==null?'':` (kernel weight ${item.cpu_weight})`}`+(item.template_available?` · saved: ${saved}`:'')+(item.cpu_template_error?` · ${item.cpu_template_error}`:'')+(item.template_available&&saved!==live?' · Differs from the saved value; set it here to match.':'');
           row.querySelector('[data-pinning]').innerHTML=`CPU pinning: ${esc(item.cpuset||'all CPUs')}${item.cpuset_template!=null&&item.cpuset_template!==item.cpuset?` (saved: ${esc(item.cpuset_template)}, used when the app is recreated)`:''}. Managed by Unraid: <a href="/Settings/CPUset">CPU Pinning settings</a>.`;
         }
+        const softLive=row.querySelector('[data-soft-live]');
+        if(softLive) {
+          const s=softOf(item), bad=Boolean(s.error)||(s.wanted!=null&&item.state==='running'&&s.ok===false);
+          softLive.classList.toggle('hr-warning',bad);
+          softLive.textContent=item.state!=='running'?'Not running. A saved limit is applied when the app starts.':s.supported===false?'This kernel offers no per-app soft limit for this app.':`Soft limit in effect: ${s.live==='max'?'none set':gib(Number(s.live))}`+(s.error?` · Not applied: ${s.error}`:bad?' · Not applied yet; Headroom retries every 15 seconds.':'');
+        }
         const swapLive=row.querySelector('[data-swap-live]');
         if(swapLive) {
           const s=swapOf(item), bad=Boolean(s.error)||(s.wanted!=null&&item.state==='running'&&s.ok===false);
@@ -143,6 +151,7 @@
         }
         if(cpuLive&&!row.dataset.dirty&&!row.contains(document.activeElement)) {
           const cpuSelect=row.querySelector('select[name=cpu_level]'); if(cpuSelect.value!==(cpuLevel(item)||'custom')) cpuSelect.innerHTML=cpuOptions(item);
+          const softInput=row.querySelector('input[name=soft_gib]'); softInput.value=softOf(item).wanted?+(softOf(item).wanted/1073741824).toFixed(3):0;
           const swapSelect=row.querySelector('select[name=swap_mode]'), size=row.querySelector('input[name=swap_gib]'), s=swapOf(item);
           swapSelect.value=swapMode(item); row.querySelector('[data-swap-size]').hidden=swapMode(item)!=='limited'; if(s.wanted) size.value=+(s.wanted/1073741824).toFixed(3);
         }
@@ -159,7 +168,7 @@
       q('[name=disk_mount]').innerHTML='<option value="">Choose a supported disk</option>'+data.disks.map(d=>`<option value="${esc(d.mount)}"${d.allowed?'':' disabled'}>${esc(d.mount)} (${esc(d.filesystem)})${d.allowed?'':' — unavailable'}</option>`).join('');
       q('[data-disk-reasons]').textContent=data.disks.filter(d=>!d.allowed).map(d=>`${d.mount}: ${d.reason}`).join('. ')||'No unsupported mounted pools found.';
       for(const form of root.querySelectorAll('form[data-form]')) {
-        if(['policy','limit','cpu','swap'].includes(form.dataset.form)) continue;
+        if(['policy','limit','cpu','swap','soft'].includes(form.dataset.form)) continue;
         for(const field of form.elements) if(field.name in config) {if(field.type==='checkbox') field.checked=config[field.name];else field.value=config[field.name];}
       }
       q('[data-form=arc] [name=gib]').value=config.arc_max/1073741824;
@@ -227,10 +236,14 @@
         if(mode==='limited'&&!(size>=0.0625)) return error('Enter at least 0.0625 GiB (64 MiB), or choose None.');
         data={name:item.name,bytes:mode==='unlimited'?null:mode==='none'?0:Math.round(size*1073741824)};
         if(mode==='none'&&item.limit&&!confirm(`${item.name} has a memory limit. With no swap allowed, the kernel stops a process in it at the limit instead of moving memory to compressed swap. Apply?`))return;
+      } else if(type==='soft') {
+        const size=Number(form.elements.soft_gib.value);
+        if(!(size===0||size>=0.0625)) return error('Enter at least 0.0625 GiB (64 MiB), or 0 for no soft limit.');
+        data={name:item.name,bytes:size===0?null:Math.round(size*1073741824)};
       } else if(type==='arc')data={bytes:Math.round(Number(form.elements.gib.value)*1073741824)};
       else for(const field of form.elements)if(field.name)data[field.name]=field.type==='checkbox'?field.checked:field.type==='number'?Number(field.value):field.value.trim();
       if(type==='alerts'&&data.act_early&&!config.act_early&&!confirm('Enable graceful early stops for explicitly eligible apps during sustained pressure? Work in that app may be interrupted.'))return;
-      change(type==='cpu'?'cpu-priority':type==='swap'?'swap-limit':type,data,button);
+      change(type==='cpu'?'cpu-priority':type==='swap'?'swap-limit':type==='soft'?'soft-limit':type,data,button);
     });
     root.addEventListener('click',e=>{
       const scoped=e.target.closest('[data-scope]');if(scoped){scope=scoped.dataset.scope;page=0;for(const button of root.querySelectorAll('[data-scope]'))button.setAttribute('aria-pressed',String(button===scoped));paintItems();return;}

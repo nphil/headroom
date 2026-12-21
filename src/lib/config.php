@@ -17,13 +17,14 @@ const CPU_LABELS = ['high' => 'Gets more CPU', 'normal' => 'Normal', 'low' => 'G
 const CPU_SHARES_MIN = 2;
 const CPU_SHARES_MAX = 262144;
 const SWAP_LIMIT_MIN = 64 * MIB;
+const SOFT_LIMIT_MIN = 64 * MIB;
 const CORE = ['emhttpd','nginx','php-fpm','dockerd','containerd','shfs','smbd','sshd','tailscaled','ttyd','rsyslogd','upsmon','usbhid-ups','upsd','libvirtd','virtqemud'];
 
 function defaults(): array {
     return ['schema' => 1, 'zram_enabled' => true, 'zram_size' => '16G', 'zram_percent' => 25,
         'zram_algo' => 'zstd', 'zram_priority' => 100, 'swappiness' => 150,
         'disk_enabled' => false, 'disk_mount' => '', 'disk_size' => '16G', 'disk_priority' => 10,
-        'arc_max' => 0, 'default_level' => 'normal', 'items' => [], 'swap_limits' => [],
+        'arc_max' => 0, 'default_level' => 'normal', 'items' => [], 'swap_limits' => [], 'soft_limits' => [],
         'alerts' => true, 'psi_enabled' => true, 'available_percent' => 10, 'psi_some' => 10, 'psi_full' => 2,
         'sustain_seconds' => 60, 'swap_percent' => 85, 'ramdisk_growth_mib' => 512,
         'act_early' => false, 'act_seconds' => 180, 'history_hours' => 72];
@@ -89,6 +90,12 @@ function validate(array $input): array {
         if (!is_int($bytes) || $bytes < 0 || ($bytes > 0 && $bytes < SWAP_LIMIT_MIN) || $bytes > 1024 * GIB) throw new \InvalidArgumentException('A swap limit is none (0) or between 64 MiB and 1024 GiB.');
     }
     ksort($c['swap_limits'], SORT_STRING);
+    if (!is_array($c['soft_limits'])) throw new \InvalidArgumentException('Invalid soft limits.');
+    foreach ($c['soft_limits'] as $name => $bytes) {
+        if (!valid_id('docker:'.$name)) throw new \InvalidArgumentException('Invalid container name in the soft limits.');
+        if (!is_int($bytes) || $bytes < SOFT_LIMIT_MIN || $bytes > 1024 * GIB) throw new \InvalidArgumentException('A soft limit is between 64 MiB and 1024 GiB.');
+    }
+    ksort($c['soft_limits'], SORT_STRING);
     foreach (CORE as $name) $c['items']['proc:'.$name] = ['level'=>'never','whole'=>false,'reserve_mib'=>0,'eligible'=>false];
     return $c;
 }
