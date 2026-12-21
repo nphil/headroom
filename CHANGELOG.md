@@ -1,5 +1,8 @@
 # Changelog
 
+## 2026.12.20.1
+Soft memory limit per app: above it the app is slowed down and its memory reclaimed before it reaches its hard limit (memory.high, which Docker on Unraid cannot set). Settings page field next to the memory limit, and control.php set-soft-limit.
+
 ## 2026.11.24.1
 Per-app CPU priority, read-only CPU pinning, per-app swap allowance and a command-line interface. CPU priority (Gets more CPU, Normal, Gives way, Gives way to everything) is saved as Docker's own --cpu-shares in the app's Unraid template (one copy, your other options and any custom number kept) and applied live with no restart; the live value is shown. Each app's CPU pinning is shown with a link to Unraid's own CPU Pinning page. The swap allowance (Unlimited, None or up to a size) is stored in Headroom's settings and written to the app's own control group, re-applied by the monitor whenever the app starts or the value drifts, read back, and any refusal is shown in the app's row. New /usr/local/emhttp/plugins/headroom/control.php (run as root, JSON in and out) lists containers with live read-backs (including reserved RAM and stop options) and sets memory limit, memory priority, CPU priority and swap limit with the same checks as the Settings page; its version command reports what it supports. See docs/HeadroomControl.md. Removing Headroom restores the original --cpu-shares and lifts swap limits. Settings gain an additive swap_limits entry; remove it before going back to an older version.
 
